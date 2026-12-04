@@ -29,14 +29,6 @@ readonly CURL_CONNECT_TIMEOUT="${CURL_CONNECT_TIMEOUT:-3}"
 readonly CURL_MAX_TIME="${CURL_MAX_TIME:-6}"
 readonly UA_BROWSER="Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
-# Optional user-provided API keys (env overrides) with public demo fallbacks
-readonly ENV_IPINFO_TOKEN="${IPINFO_TOKEN:-}"
-readonly ENV_IPREGISTRY_KEY="${IPREGISTRY_KEY:-sb69ksjcajfs4c}"
-readonly ENV_ABUSEIPDB_KEY="${ABUSEIPDB_KEY:-}"
-readonly ENV_IPQS_KEY="${IPQS_KEY:-}"
-readonly ENV_IPDATA_KEY="${IPDATA_KEY:-}"
-readonly ENV_IP2LOC_KEY="${IP2LOCATION_KEY:-}"
-
 usage() {
     cat <<'EOF'
 Usage: bash ipcheck.sh [OPTIONS]
@@ -52,10 +44,6 @@ Options:
   -j, --json         Output report as JSON
       --no-color     Disable ANSI colors
   -h, --help         Show this help message
-
-Optional Environment Variables (override public demo APIs):
-  IPINFO_TOKEN, IPREGISTRY_KEY, ABUSEIPDB_KEY, IPQS_KEY, IPDATA_KEY,
-  IP2LOCATION_KEY, CURL_CONNECT_TIMEOUT, CURL_MAX_TIME, NO_COLOR
 EOF
 }
 
@@ -589,7 +577,7 @@ classify_ip_type() {
     esac
 }
 
-# Exact 11-column visual width: clean dot-pill style (no solid background blocks)
+# Exact 11-column visual width: clean dot-pill style
 format_type_badge() {
     local val="${1,,}"
     case "$val" in
@@ -672,7 +660,7 @@ fmt_reg() {
     fi
 }
 
-# Exact 11-column visual width for Section V (clean icon + text, no solid bg boxes)
+# Exact 11-column visual width for Section V
 fmt_srv_status() {
     case "${1:-}" in
         Yes)      printf '%s✔ %-9s%s' "$C_GREEN"  "Allow"    "$C_RESET" ;;
@@ -742,18 +730,15 @@ fetch_ip_databases() {
     ) &
 
     (
-        if [[ -n "$ENV_IPINFO_TOKEN" ]]; then
-            curl_fetch -H "Authorization: Bearer $ENV_IPINFO_TOKEN" \
-                "https://ipinfo.io/${target_ip}/json" > "$tmp_dir/ipinfo_official.json"
-        fi
         local url="https://ipinfo.io/widget/demo/${target_ip}"
         [[ "$ipv_mode" == "-6" ]] && url="https://v6.ipinfo.io/widget/demo/${target_ip}"
         curl_fetch -H "Referer: https://ipinfo.io/" "$url" > "$tmp_dir/ipinfo_widget.json"
     ) &
 
     (
+        local reg_key="sb69ksjcajfs4c"
         curl_fetch --compressed -H "Origin: https://ipregistry.co" -H "Referer: https://ipregistry.co/" \
-            "https://api.ipregistry.co/${target_ip}?hostname=true&key=${ENV_IPREGISTRY_KEY}" > "$tmp_dir/ipregistry.json"
+            "https://api.ipregistry.co/${target_ip}?hostname=true&key=${reg_key}" > "$tmp_dir/ipregistry.json"
     ) &
 
     (
@@ -776,45 +761,22 @@ fetch_ip_databases() {
     ) &
 
     (
-        if [[ -n "$ENV_IP2LOC_KEY" ]]; then
-            curl_fetch "https://api.ip2location.io/?key=${ENV_IP2LOC_KEY}&ip=${target_ip}" > "$tmp_dir/ip2location.json"
-        else
-            curl_fetch "https://ipinfo.check.place/${target_ip}?db=ip2location" > "$tmp_dir/ip2location.json"
-            curl_fetch "https://api.ip2location.io/?ip=${target_ip}" > "$tmp_dir/ip2loc_direct.json"
-        fi
+        curl_fetch "https://ipinfo.check.place/${target_ip}?db=ip2location" > "$tmp_dir/ip2location.json"
+        curl_fetch "https://api.ip2location.io/?ip=${target_ip}" > "$tmp_dir/ip2loc_direct.json"
     ) &
 
     (
-        if [[ -n "$ENV_IPDATA_KEY" ]]; then
-            curl_fetch "https://api.ipdata.co/${target_ip}?api-key=${ENV_IPDATA_KEY}" > "$tmp_dir/ipdata.json"
-        else
-            curl_fetch "https://ipinfo.check.place/${target_ip}?db=ipdata" > "$tmp_dir/ipdata.json"
-            if ! jq -e '.asn' "$tmp_dir/ipdata.json" &>/dev/null; then
-                local ipd_key
-                ipd_key=$(curl_fetch "https://ipdata.co" | grep -oE 'api-key=[a-zA-Z0-9]+' | head -n1 | cut -d= -f2 || true)
-                [[ -n "$ipd_key" ]] && curl_fetch -H "Referer: https://ipdata.co/" \
-                    "https://api.ipdata.co/${target_ip}?api-key=${ipd_key}" > "$tmp_dir/ipdata.json"
-            fi
+        curl_fetch "https://ipinfo.check.place/${target_ip}?db=ipdata" > "$tmp_dir/ipdata.json"
+        if ! jq -e '.asn' "$tmp_dir/ipdata.json" &>/dev/null; then
+            local ipd_key
+            ipd_key=$(curl_fetch "https://ipdata.co" | grep -oE 'api-key=[a-zA-Z0-9]+' | head -n1 | cut -d= -f2 || true)
+            [[ -n "$ipd_key" ]] && curl_fetch -H "Referer: https://ipdata.co/" \
+                "https://api.ipdata.co/${target_ip}?api-key=${ipd_key}" > "$tmp_dir/ipdata.json"
         fi
     ) &
 
-    (
-        if [[ -n "$ENV_ABUSEIPDB_KEY" ]]; then
-            curl_fetch -H "Key: ${ENV_ABUSEIPDB_KEY}" -H "Accept: application/json" \
-                "https://api.abuseipdb.com/api/v2/check?ipAddress=${target_ip}&maxAgeInDays=90" > "$tmp_dir/abuseipdb.json"
-        else
-            curl_fetch "https://ipinfo.check.place/${target_ip}?db=abuseipdb" > "$tmp_dir/abuseipdb.json"
-        fi
-    ) &
-
-    (
-        if [[ -n "$ENV_IPQS_KEY" ]]; then
-            curl_fetch "https://ipqualityscore.com/api/json/ip/${ENV_IPQS_KEY}/${target_ip}?strictness=0&allow_public_access_points=true" \
-                > "$tmp_dir/ipqs.json"
-        else
-            curl_fetch "https://ipinfo.check.place/${target_ip}?db=ipqualityscore" > "$tmp_dir/ipqs.json"
-        fi
-    ) &
+    curl_fetch "https://ipinfo.check.place/${target_ip}?db=abuseipdb" > "$tmp_dir/abuseipdb.json" &
+    curl_fetch "https://ipinfo.check.place/${target_ip}?db=ipqualityscore" > "$tmp_dir/ipqs.json" &
 
     (
         if ((is_local == 1)); then
@@ -1152,17 +1114,6 @@ parse_stack_data() {
         .data.country, .data.loc, .data.asn.type, .data.company.type
     ]'); then
         IFS="$US" read -r inf_asn inf_org inf_city inf_postal inf_cc inf_loc inf_utype inf_ctype <<<"$line" || true
-    fi
-    if [[ -s "$tmp_dir/ipinfo_official.json" ]]; then
-        local io_org="N/A" io_city="N/A" io_postal="N/A" io_cc="N/A" io_loc="N/A"
-        if line=$(jq_fields "$tmp_dir/ipinfo_official.json" '[.org, .city, .postal, .country, .loc]'); then
-            IFS="$US" read -r io_org io_city io_postal io_cc io_loc <<<"$line" || true
-            [[ "$inf_city" == "N/A" ]] && inf_city="$io_city"
-            [[ "$inf_postal" == "N/A" ]] && inf_postal="$io_postal"
-            [[ "$inf_cc" == "N/A" ]] && inf_cc="$io_cc"
-            [[ "$inf_loc" == "N/A" ]] && inf_loc="$io_loc"
-            [[ "$inf_asn" == "N/A" && "$io_org" =~ ^(AS[0-9]+) ]] && inf_asn="${BASH_REMATCH[1]}"
-        fi
     fi
 
     local ipa_status="N/A" ipa_as="N/A" ipa_org="N/A" ipa_city="N/A" ipa_cc="N/A" ipa_cname="N/A"

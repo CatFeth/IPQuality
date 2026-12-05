@@ -137,10 +137,12 @@ readonly -a MAIL_PROVIDERS=(
     "Zoho|mx.zoho.com"
 )
 
-BASE_TMP=$(mktemp -d -t ipq.XXXXXX)
+BASE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/ipq.XXXXXX")
 FRAME_IDX=0
 
 cleanup() {
+    trap - EXIT INT TERM
+    [[ -t 2 ]] && printf '%s' "$CLEAR_LINE" >&2
     local pid
     for pid in $(jobs -pr 2>/dev/null); do
         if command -v pkill &>/dev/null; then
@@ -148,9 +150,11 @@ cleanup() {
         fi
         kill -TERM "$pid" 2>/dev/null || true
     done
-    rm -rf -- "$BASE_TMP"
+    [[ -n "${BASE_TMP:-}" && -d "$BASE_TMP" ]] && rm -rf -- "$BASE_TMP"
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap cleanup EXIT
 
 # ==============================================================================
 # DEPENDENCIES
@@ -158,8 +162,9 @@ trap cleanup EXIT INT TERM
 check_deps() {
     local missing_cmds=()
     local need_dns=false
+    local cmd
 
-    for cmd in curl jq awk sed tr head cut timeout; do
+    for cmd in curl jq awk sed grep tr head cut wc timeout; do
         command -v "$cmd" &>/dev/null || missing_cmds+=("$cmd")
     done
     if ! command -v dig &>/dev/null && ! command -v host &>/dev/null; then
@@ -168,13 +173,13 @@ check_deps() {
 
     ((${#missing_cmds[@]} == 0)) && [[ "$need_dns" == false ]] && return 0
 
-    if ((EUID == 0)); then
+    if ((${EUID:-$(id -u)} == 0)); then
         local pm="" pkgs=() c
         if command -v apt-get &>/dev/null; then
             for c in "${missing_cmds[@]}"; do
                 case "$c" in
                     awk) pkgs+=("gawk") ;;
-                    timeout|tr|head|cut) pkgs+=("coreutils") ;;
+                    timeout|tr|head|cut|wc) pkgs+=("coreutils") ;;
                     *) pkgs+=("$c") ;;
                 esac
             done
@@ -185,7 +190,7 @@ check_deps() {
             for c in "${missing_cmds[@]}"; do
                 case "$c" in
                     awk) pkgs+=("gawk") ;;
-                    timeout|tr|head|cut) pkgs+=("coreutils") ;;
+                    timeout|tr|head|cut|wc) pkgs+=("coreutils") ;;
                     *) pkgs+=("$c") ;;
                 esac
             done
@@ -195,7 +200,7 @@ check_deps() {
             for c in "${missing_cmds[@]}"; do
                 case "$c" in
                     awk) pkgs+=("gawk") ;;
-                    timeout|tr|head|cut) pkgs+=("coreutils") ;;
+                    timeout|tr|head|cut|wc) pkgs+=("coreutils") ;;
                     *) pkgs+=("$c") ;;
                 esac
             done
@@ -205,7 +210,7 @@ check_deps() {
             for c in "${missing_cmds[@]}"; do
                 case "$c" in
                     awk) pkgs+=("gawk") ;;
-                    timeout|tr|head|cut) pkgs+=("coreutils") ;;
+                    timeout|tr|head|cut|wc) pkgs+=("coreutils") ;;
                     *) pkgs+=("$c") ;;
                 esac
             done
@@ -215,7 +220,7 @@ check_deps() {
             for c in "${missing_cmds[@]}"; do
                 case "$c" in
                     awk) pkgs+=("gawk") ;;
-                    timeout|tr|head|cut) pkgs+=("coreutils") ;;
+                    timeout|tr|head|cut|wc) pkgs+=("coreutils") ;;
                     *) pkgs+=("$c") ;;
                 esac
             done
@@ -225,7 +230,7 @@ check_deps() {
     fi
 
     local still_missing=()
-    for cmd in curl jq awk sed tr head cut timeout; do
+    for cmd in curl jq awk sed grep tr head cut wc timeout; do
         command -v "$cmd" &>/dev/null || still_missing+=("$cmd")
     done
     if ! command -v dig &>/dev/null && ! command -v host &>/dev/null; then
@@ -244,6 +249,17 @@ check_deps() {
 # ==============================================================================
 is_uint() {
     [[ "${1:-}" =~ ^[0-9]+$ ]]
+}
+
+pick_first() {
+    local v
+    for v in "$@"; do
+        if [[ -n "$v" && "$v" != "N/A" && "$v" != "null" ]]; then
+            printf '%s' "$v"
+            return 0
+        fi
+    done
+    printf 'N/A'
 }
 
 is_valid_ipv4() {
@@ -423,24 +439,29 @@ check_smtp_port25() {
 jq_fields() {
     local file="$1" expr="$2"
     [[ ! -s "$file" ]] && return 1
-    jq -r "($expr) | map(if . == null or . == \"\" then \"N/A\" else (tostring | gsub(\"[\\r\\n\\u001f]\"; \" \")) end) | join(\"\\u001f\")" "$file" 2>/dev/null
+    jq -r "($expr) | map(if . == null or . == \"\" then \"N/A\" else (tostring | gsub(\"[\\r\\n\\t\\u001f]\"; \" \")) end) | join(\"\\u001f\")" "$file" 2>/dev/null
 }
 
 parse_scam_html_yn() {
     local html="$1" label="$2" val=""
-    val=$(sed -n "s/.*${label}<\/th>[[:space:]]*<td><div[^>]*>\(Yes\|No\)<\/div><\/td>.*/\1/p" <<<"$html" | head -n1)
+    val=$(sed -En "s/.*${label}<\/th>[[:space:]]*<td><div[^>]*>(Yes|No)<\/div><\/td>.*/\1/p" <<<"$html" | head -n1)
     [[ -n "$val" ]] && printf '%s' "$val" || printf 'N/A'
 }
 
 wait_with_spinner() {
-    local label="$1" total
-    total=$(jobs -pr | wc -l)
+    local label="$1" total=0 running=0
+    local -a _jobs=()
+
+    jobs -pr > "$BASE_TMP/.jobs" 2>/dev/null || true
+    mapfile -t _jobs < "$BASE_TMP/.jobs"
+    total=${#_jobs[@]}
     ((total == 0)) && return 0
 
     if [[ -t 2 ]]; then
         while true; do
-            local running
-            running=$(jobs -pr | wc -l)
+            jobs -pr > "$BASE_TMP/.jobs" 2>/dev/null || true
+            mapfile -t _jobs < "$BASE_TMP/.jobs"
+            running=${#_jobs[@]}
             ((running == 0)) && break
             local frame="${SPINNER_FRAMES[FRAME_IDX % ${#SPINNER_FRAMES[@]}]}"
             FRAME_IDX=$((FRAME_IDX + 1))
@@ -566,11 +587,11 @@ print_section() {
 classify_ip_type() {
     local val="${1,,}"
     case "$val" in
-        *hosting*|*datacenter*|*dch*|*transit*|*cloud*|*server*|*vpn*|*colocation*|*cdn*|*content*|*spider*|*ses*|*crawler*|*bot*)
+        *hosting*|*datacenter*|*dch*|*transit*|*cloud*|*server*|*colocation*|*vpn*|*tor*|*socks*|*proxy*|*anonym*|*cdn*|*content*|*spider*|*crawler*|*robot*|*bot*|ses)
             printf 'Hosting' ;;
-        *line*|*fixed*|*isp*|*residential*|*home*|*dsl*|*cable*|*mobile*|*mob*|*cellular*|*wireless*)
+        *line*|*fixed*|*dialup*|*isp*|*residential*|*home*|*dsl*|*cable*|*satellite*|*telecom*|*mobile*|*mob*|*cellular*|*wireless*)
             printf 'ISP' ;;
-        *business*|*com*|*commercial*|*corporate*|*org*|*bank*|*edu*|*university*|*school*|*gov*|*mil*)
+        *business*|*commercial*|*corporate*|*bank*|*edu*|*university*|*school*|*college*|*gov*|*mil*|com|org)
             printf 'Business' ;;
         *)
             printf 'Unknown' ;;
@@ -581,21 +602,23 @@ classify_ip_type() {
 format_type_badge() {
     local val="${1,,}"
     case "$val" in
-        *hosting*|*datacenter*|*dch*|*transit*|*cloud*|*server*|*vpn*|*colocation*)
+        *hosting*|*datacenter*|*dch*|*transit*|*cloud*|*server*|*colocation*)
             printf '%s● %-9s%s' "$C_RED" "Hosting" "$C_RESET" ;;
+        *vpn*|*tor*|*socks*|*proxy*|*anonym*)
+            printf '%s● %-9s%s' "$C_RED" "Proxy/VPN" "$C_RESET" ;;
         *cdn*|*content*)
             printf '%s● %-9s%s' "$C_RED" "CDN" "$C_RESET" ;;
-        *spider*|*ses*|*crawler*|*bot*)
+        *spider*|*crawler*|*robot*|*bot*|ses)
             printf '%s● %-9s%s' "$C_RED" "Crawler" "$C_RESET" ;;
-        *line*|*fixed*)
+        *line*|*fixed*|*dialup*)
             printf '%s● %-9s%s' "$C_GREEN" "Line" "$C_RESET" ;;
-        *isp*|*residential*|*home*|*dsl*|*cable*)
+        *isp*|*residential*|*home*|*dsl*|*cable*|*satellite*|*telecom*)
             printf '%s● %-9s%s' "$C_GREEN" "ISP" "$C_RESET" ;;
         *mobile*|*mob*|*cellular*|*wireless*)
             printf '%s● %-9s%s' "$C_GREEN" "Mobile" "$C_RESET" ;;
-        *business*|*com*|*commercial*|*corporate*|*org*|*bank*)
+        *business*|*commercial*|*corporate*|*bank*|com|org)
             printf '%s● %-9s%s' "$C_YELLOW" "Business" "$C_RESET" ;;
-        *edu*|*university*|*school*)
+        *edu*|*university*|*school*|*college*)
             printf '%s● %-9s%s' "$C_YELLOW" "Edu" "$C_RESET" ;;
         *gov*|*mil*)
             printf '%s● %-9s%s' "$C_YELLOW" "Gov" "$C_RESET" ;;
@@ -767,7 +790,7 @@ fetch_ip_databases() {
 
     (
         curl_fetch "https://ipinfo.check.place/${target_ip}?db=ipdata" > "$tmp_dir/ipdata.json"
-        if ! jq -e '.asn' "$tmp_dir/ipdata.json" &>/dev/null; then
+        if ! jq -e '.ip // .country_code' "$tmp_dir/ipdata.json" &>/dev/null; then
             local ipd_key
             ipd_key=$(curl_fetch "https://ipdata.co" | grep -oE 'api-key=[a-zA-Z0-9]+' | head -n1 | cut -d= -f2 || true)
             [[ -n "$ipd_key" ]] && curl_fetch -H "Referer: https://ipdata.co/" \
@@ -802,7 +825,8 @@ fetch_streaming_and_ai() {
     (
         local yt_sw gl prem_res
         yt_sw=$(curl_fetch "$ipv_mode" "https://www.youtube.com/sw.js_data")
-        gl=$(jq -r '.[0][2][0][0][1] // empty' <<<"${yt_sw#")]}'"}" 2>/dev/null || true)
+        yt_sw="${yt_sw#")]}'"}"
+        gl=$(jq -r '.[0][2][0][0][1] // empty' <<<"$yt_sw" 2>/dev/null || true)
         prem_res=$(curl_fetch "$ipv_mode" "https://www.youtube.com/youtubei/v1/browse" \
             -H "Content-Type: application/json" \
             -d '{"context":{"client":{"clientName":"MWEB","clientVersion":"2.20261020.00.00","hl":"en","gl":"US"}},"browseId":"SPunlimited"}')
@@ -811,7 +835,7 @@ fetch_streaming_and_ai() {
             [[ "$ipv_mode" == "-6" ]] && echo "NoIPv6|N/A|N/A" > "$tmp_dir/srv_youtube" || echo "Error|N/A|N/A" > "$tmp_dir/srv_youtube"
         elif [[ "$prem_res" == *"premiumPurchaseButtonRenderer"* ]]; then
             echo "Yes|${gl:-US}|Native" > "$tmp_dir/srv_youtube"
-        elif [[ -n "$prem_res" ]]; then
+        elif jq -e '.responseContext' <<<"$prem_res" &>/dev/null; then
             echo "NoPrem|${gl:-N/A}|GoogleDB" > "$tmp_dir/srv_youtube"
         else
             echo "Error|${gl:-N/A}|N/A" > "$tmp_dir/srv_youtube"
@@ -844,7 +868,7 @@ fetch_streaming_and_ai() {
         fi
     ) &
 
-    # Netflix + Netflix OCA CDN
+    # Netflix + Netflix OCA CDN (dual title check: non-original + original)
     (
         local nf_fast nf_reg nf_url node="" iata="" oca_cc=""
         nf_fast=$(curl_fetch "$ipv_mode" "https://api.fast.com/netflix/speedtest/v2?https=true&token=YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm&urlCount=1")
@@ -858,14 +882,17 @@ fetch_streaming_and_ai() {
         [[ -z "$oca_cc" && -n "$iata" ]] && oca_cc=$(iata_to_country "$iata")
         printf '%s|%s\n' "${oca_cc:--}" "${node:-${iata:--}}" > "$tmp_dir/cdn_netflix"
 
-        local nf_code
+        local nf_code nf_orig
         nf_code=$(curl_fetch "$ipv_mode" -o /dev/null -w "%{http_code}" "https://www.netflix.com/title/81280792")
-        if [[ "$nf_code" == "000" || -z "$nf_code" ]]; then
+        nf_orig=$(curl_fetch "$ipv_mode" -o /dev/null -w "%{http_code}" "https://www.netflix.com/title/80018499")
+        if [[ ("$nf_code" == "000" || -z "$nf_code") && ("$nf_orig" == "000" || -z "$nf_orig") ]]; then
             [[ "$ipv_mode" == "-6" ]] && echo "NoIPv6|N/A|N/A" > "$tmp_dir/srv_netflix" || echo "Error|N/A|N/A" > "$tmp_dir/srv_netflix"
         elif [[ "$nf_code" == "200" ]]; then
             echo "Yes|${nf_reg:-OK}|Native" > "$tmp_dir/srv_netflix"
-        else
+        elif [[ "$nf_orig" == "200" ]]; then
             echo "OrigOnly|${nf_reg:-N/A}|Proxy" > "$tmp_dir/srv_netflix"
+        else
+            echo "Block|${nf_reg:-N/A}|HTTP ${nf_orig}" > "$tmp_dir/srv_netflix"
         fi
     ) &
 
@@ -882,8 +909,10 @@ fetch_streaming_and_ai() {
             [[ "$ipv_mode" == "-6" ]] && echo "NoIPv6|N/A|N/A" > "$tmp_dir/srv_disney" || echo "Error|N/A|N/A" > "$tmp_dir/srv_disney"
         elif [[ "$dp_ok" == "true" ]]; then
             echo "Yes|${dp_reg}|Native" > "$tmp_dir/srv_disney"
-        else
+        elif jq -e '.extensions.sdk.session' <<<"$dp_res" &>/dev/null; then
             echo "Block|${dp_reg:-N/A}|N/A" > "$tmp_dir/srv_disney"
+        else
+            echo "Error|${dp_reg:-N/A}|N/A" > "$tmp_dir/srv_disney"
         fi
     ) &
 
@@ -898,8 +927,10 @@ fetch_streaming_and_ai() {
             [[ "$ipv_mode" == "-6" ]] && echo "NoIPv6|N/A|N/A" > "$tmp_dir/srv_spotify" || echo "Error|N/A|N/A" > "$tmp_dir/srv_spotify"
         elif [[ "$sp_ok" == "true" ]]; then
             echo "Yes|${sp_reg}|Native" > "$tmp_dir/srv_spotify"
-        else
+        elif [[ -n "$sp_ok" ]]; then
             echo "Block|${sp_reg:-N/A}|N/A" > "$tmp_dir/srv_spotify"
+        else
+            echo "Error|${sp_reg:-N/A}|N/A" > "$tmp_dir/srv_spotify"
         fi
     ) &
 
@@ -914,8 +945,10 @@ fetch_streaming_and_ai() {
             [[ "$ipv_mode" == "-6" ]] && echo "NoIPv6|N/A|N/A" > "$tmp_dir/srv_twitch" || echo "Error|N/A|N/A" > "$tmp_dir/srv_twitch"
         elif [[ -n "$tw_reg" ]]; then
             echo "Yes|${tw_reg}|Native" > "$tmp_dir/srv_twitch"
-        else
+        elif jq -e '.[0].data.requestInfo' <<<"$tw_res" &>/dev/null; then
             echo "Block|N/A|N/A" > "$tmp_dir/srv_twitch"
+        else
+            echo "Error|N/A|N/A" > "$tmp_dir/srv_twitch"
         fi
     ) &
 
@@ -923,7 +956,9 @@ fetch_streaming_and_ai() {
     (
         local oa_res oa_code oa_reg=""
         oa_res=$(curl_fetch "$ipv_mode" -X POST \
+            -H "Content-Type: application/json" \
             -H "Statsig-Api-Key: client-zUdXdSTygXJdzoE0sWTkP8GKTVsUMF2IRM7ShVO2JAG" \
+            -d '{}' \
             "https://ab.chatgpt.com/v1/initialize")
         [[ "$oa_res" =~ \"derived_fields\":\{[^\}]*\"country\":\"([^\"]*)\" ]] && oa_reg="${BASH_REMATCH[1]}"
         oa_code=$(curl_fetch "$ipv_mode" -o /dev/null -w "%{http_code}" "https://api.openai.com/v1/models")
@@ -976,7 +1011,9 @@ fetch_cdn_and_web() {
         cf_cc=$(jq -r '.colo.cca2 // empty' <<<"$cf_meta" 2>/dev/null || true)
         cf_iata=$(jq -r '.colo.iata // empty' <<<"$cf_meta" 2>/dev/null || true)
         printf '%s|%s\n' "${cf_cc:--}" "${cf_iata:--}" > "$tmp_dir/cdn_cloudflare"
-        if [[ -n "$cf_iata" ]]; then
+        if [[ -z "$cf_meta" ]]; then
+            [[ "$ipv_mode" == "-6" ]] && echo "NoIPv6|N/A|Err" > "$tmp_dir/cdn_cf" || echo "Error|N/A|Err" > "$tmp_dir/cdn_cf"
+        elif [[ -n "$cf_iata" ]]; then
             echo "Clean|${cf_cc:-OK}|200 OK" > "$tmp_dir/cdn_cf"
         else
             echo "Block|N/A|Err" > "$tmp_dir/cdn_cf"
@@ -998,9 +1035,11 @@ fetch_cdn_and_web() {
     (
         local fs_hdr pop="" iata="" cc=""
         fs_hdr=$(curl_fetch "$ipv_mode" -I "https://www.fastly.com/robots.txt" | tr -d '\r')
-        if [[ "$fs_hdr" =~ [Xx]-[Ss]erved-[Bb]y:\ *([^[:space:],]+) ]]; then
-            pop="${BASH_REMATCH[1]#cache-}"
-            [[ "$pop" =~ -([A-Z]{3})$ ]] && iata="${BASH_REMATCH[1]}"
+        if [[ "$fs_hdr" =~ [Xx]-[Ss]erved-[Bb]y:\ *([^\r\n]+) ]]; then
+            pop="${BASH_REMATCH[1]##*,}"
+            pop="${pop//[[:space:]]/}"
+            pop="${pop#cache-}"
+            [[ "${pop^^}" =~ -([A-Z]{3})$ ]] && iata="${BASH_REMATCH[1]}"
         fi
         [[ -n "$iata" ]] && cc=$(iata_to_country "$iata")
         printf '%s|%s\n' "${cc:--}" "${pop:--}" > "$tmp_dir/cdn_fastly"
@@ -1012,8 +1051,8 @@ fetch_cdn_and_web() {
             -w "\nCODE:%{http_code}\n" "https://www.google.com/search?q=cats")
         [[ "$gs_out" =~ CODE:([0-9]{3}) ]] && gs_code="${BASH_REMATCH[1]}"
         if [[ -z "$gs_code" || "$gs_code" == "000" ]]; then
-            echo "Error|N/A|Err" > "$tmp_dir/cdn_google"
-        elif [[ "$gs_out" == *"/sorry/"* || "$gs_code" == "429" ]]; then
+            [[ "$ipv_mode" == "-6" ]] && echo "NoIPv6|N/A|Err" > "$tmp_dir/cdn_google" || echo "Error|N/A|Err" > "$tmp_dir/cdn_google"
+        elif [[ "$gs_out" == *"/sorry/"* || "$gs_out" == *"g-recaptcha"* || "$gs_code" == "429" ]]; then
             echo "Captcha|N/A|429" > "$tmp_dir/cdn_google"
         elif [[ "$gs_code" == "200" ]]; then
             echo "Clean|OK|200 OK" > "$tmp_dir/cdn_google"
@@ -1100,7 +1139,7 @@ parse_stack_data() {
 
     local rp_asn="N/A" rp_org="N/A" rp_regcc="N/A"
     if line=$(jq_fields "$tmp_dir/ripe_asn.json" '[
-        .data.asns[0].asn, (.data.asns[0].holder // "" | sub("^\\S+ (- )?"; ""))
+        .data.asns[0].asn, (.data.asns[0].holder // "" | sub("^\\S+ - "; ""))
     ]'); then
         IFS="$US" read -r rp_asn rp_org <<<"$line" || true
     fi
@@ -1124,16 +1163,6 @@ parse_stack_data() {
     ]'); then
         IFS="$US" read -r ipa_status ipa_as ipa_org ipa_city ipa_cc ipa_cname ipa_tz ipa_lat ipa_lon ipa_proxy ipa_host ipa_mob <<<"$line" || true
     fi
-
-    pick_first() {
-        local v
-        for v in "$@"; do
-            if [[ -n "$v" && "$v" != "N/A" && "$v" != "null" ]]; then
-                printf '%s' "$v"; return 0
-            fi
-        done
-        printf 'N/A'
-    }
 
     local raw_asn
     raw_asn=$(pick_first "$mm_asn" "$m2_asn" "$rp_asn" "$inf_asn" "${ipa_as%% *}")
@@ -1382,7 +1411,7 @@ parse_stack_data() {
 
     local i2l_srv="N/A"
     if [[ "$i2l_ut" != "N/A" ]]; then
-        i2l_srv="No"; [[ "$i2l_ut" =~ (DCH|SES|hosting|Hosting) ]] && i2l_srv="Yes"
+        i2l_srv="No"; [[ "${i2l_ut^^}" =~ (DCH|SES|CDN|HOSTING) ]] && i2l_srv="Yes"
     fi
 
     R[f_v_i2l]="$i2l_vpn"; R[f_v_api]="$api_vpn"; R[f_v_reg]="$reg_vpn"; R[f_v_ipq]="$ipq_vpn"
@@ -1699,7 +1728,7 @@ render_json_report() {
     ((${#listed_arr[@]} > 0)) && listed_json=$(printf '%s\n' "${listed_arr[@]}" | jq -R . | jq -s .)
     ((${#skipped_arr[@]} > 0)) && skipped_json=$(printf '%s\n' "${skipped_arr[@]}" | jq -R . | jq -s .)
 
-    local mail_json="{}"
+    local mail_json="null"
     if ((is_local == 1)) && [[ "$SKIP_MAIL" == false ]]; then
         mail_json=$(
             local m_item m_name mst
@@ -1710,6 +1739,89 @@ render_json_report() {
             done | jq -Rn '[inputs | split("\t") | {(.[0]): .[1]}] | add // {}'
         )
     fi
+
+    local stream_json="null" cdn_json="null"
+    if ((is_local == 1)) && [[ "$SKIP_STREAM" == false ]]; then
+        stream_json=$(
+            local entry key fname st reg tp
+            for entry in \
+                "tiktok|srv_tiktok" "disney|srv_disney" "netflix|srv_netflix" \
+                "youtube|srv_youtube" "spotify|srv_spotify" "twitch|srv_twitch" \
+                "chatgpt|ai_chatgpt" "gemini|ai_gemini" "claude|ai_claude" \
+                "grok|ai_grok" "cloudflare|cdn_cf" "google|cdn_google"
+            do
+                IFS='|' read -r key fname <<<"$entry"
+                IFS='|' read -r st reg tp <<<"$(cat "$tmp_dir/$fname" 2>/dev/null || true)"
+                printf '%s\t%s\t%s\t%s\n' "$key" "${st:-N/A}" "${reg:-N/A}" "${tp:-N/A}"
+            done | jq -Rn '
+                def clean: if . == "" or . == "N/A" then null else . end;
+                [inputs | split("\t") | {(.[0]): {status: (.[1] | clean), region: (.[2] | clean), type: (.[3] | clean)}}] | add // {}
+            '
+        )
+        cdn_json=$(
+            local entry key fname cc node
+            for entry in \
+                "cloudflare|cdn_cloudflare" "youtube|cdn_youtube" \
+                "netflix|cdn_netflix" "fastly|cdn_fastly"
+            do
+                IFS='|' read -r key fname <<<"$entry"
+                IFS='|' read -r cc node <<<"$(cat "$tmp_dir/$fname" 2>/dev/null || echo '-|-')"
+                printf '%s\t%s\t%s\n' "$key" "${cc:--}" "${node:--}"
+            done | jq -Rn '
+                def clean: if . == "" or . == "-" or . == "N/A" then null else . end;
+                [inputs | split("\t") | {(.[0]): {country: (.[1] | clean), node: (.[2] | clean)}}] | add // {}
+            '
+        )
+    fi
+
+    local ip_type_json
+    ip_type_json=$(
+        printf '%s\t%s\t%s\n' \
+            "ipinfo"      "${R[t_inf_u]}" "${R[t_inf_c]}" \
+            "ipregistry"  "${R[t_reg_u]}" "${R[t_reg_c]}" \
+            "ipapi_is"    "${R[t_api_u]}" "${R[t_api_c]}" \
+            "ip2location" "${R[t_i2l_u]}" "${R[t_i2l_c]}" \
+            "ipdata"      "${R[t_ipd_u]}" "${R[t_ipd_c]}" \
+            "dbip"        "${R[t_dbp_u]}" "${R[t_dbp_c]}" \
+            "maxmind"     "${R[t_max_u]}" "N/A" \
+            "abuseipdb"   "${R[t_abu_u]}" "N/A" \
+            "proxycheck"  "${R[t_pck_u]}" "N/A" \
+            "ip_api"      "${R[t_ipa_u]}" "N/A" \
+            "ipquery"     "${R[t_ipq_u]}" "N/A" \
+            "scamalytics" "${R[t_scm_u]}" "N/A" \
+        | jq -Rn '
+            def clean: if . == "" or . == "N/A" or . == "null" then null else . end;
+            [inputs | split("\t") | {(.[0]): {usage: (.[1] | clean), company: (.[2] | clean)}}] | add // {}
+        '
+    )
+
+    local factors_json
+    factors_json=$(
+        local src_list=("ip2location|i2l" "ipapi_is|api" "ipregistry|reg" "ipquery|ipq" "scamalytics|scm" "ipdata|ipd" "proxycheck|pck" "ip_api|ipa" "ipqualityscore|pqs")
+        local item sname skey
+        for item in "${src_list[@]}"; do
+            IFS='|' read -r sname skey <<<"$item"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                "$sname" \
+                "${R[f_c_${skey}]}" "${R[f_p_${skey}]}" "${R[f_v_${skey}]}" \
+                "${R[f_r_${skey}]}" "${R[f_s_${skey}]}" "${R[f_a_${skey}]}" "${R[f_b_${skey}]}"
+        done | jq -Rn '
+            def str_or_null: if . == "" or . == "N/A" or . == "null" then null else . end;
+            def bool_or_null:
+                if . == "true" or . == "Yes" or . == "yes" or . == "1" then true
+                elif . == "false" or . == "No" or . == "no" or . == "0" then false
+                else null end;
+            [inputs | split("\t") | {(.[0]): {
+                country: (.[1] | str_or_null),
+                proxy:   (.[2] | bool_or_null),
+                vpn:     (.[3] | bool_or_null),
+                tor:     (.[4] | bool_or_null),
+                server:  (.[5] | bool_or_null),
+                abuser:  (.[6] | bool_or_null),
+                robot:   (.[7] | bool_or_null)
+            }}] | add // {}
+        '
+    )
 
     jq -n \
         --arg stack "$ipv_label" \
@@ -1725,6 +1837,7 @@ render_json_report() {
         --arg timezone "${R[tz]}" \
         --arg coordinates "${R[coords]}" \
         --arg ptr "${R[ptr]}" \
+        --argjson ip_type "$ip_type_json" \
         --arg sc_scam "${R[sc_scam]}" \
         --arg sc_ipqs "${R[sc_ipqs]}" \
         --arg sc_ipq "${R[sc_ipq]}" \
@@ -1736,29 +1849,55 @@ render_json_report() {
         --arg sc_ipreg "${R[sc_ipreg]}" \
         --arg sc_ipdata "${R[sc_ipdata]}" \
         --arg sc_dbip "${R[sc_dbip]}" \
+        --argjson risk_factors "$factors_json" \
+        --argjson streaming_ai "$stream_json" \
+        --argjson cdn_edge "$cdn_json" \
         --argjson rbl_total "$rbl_total" \
         --argjson rbl_listed "$listed_json" \
         --argjson rbl_skipped "$skipped_json" \
         --argjson mail "$mail_json" \
-        '{
+        '
+        def str_or_null: if . == "" or . == "N/A" or . == "null" then null else . end;
+        def num_or_null: if . == "" or . == "N/A" or . == "null" then null else (tonumber? // null) end;
+        {
             stack: $stack,
             ip: $ip,
             masked: $masked,
             basic: {
-                asn: $asn, org: $org, city: $city, postal: $postal,
-                country: $country, country_code: $country_code,
-                registered_in: $registered_in, timezone: $timezone,
-                coordinates: $coordinates, ptr: $ptr
+                asn: ($asn | str_or_null),
+                org: ($org | str_or_null),
+                city: ($city | str_or_null),
+                postal: ($postal | str_or_null),
+                country: ($country | str_or_null),
+                country_code: ($country_code | str_or_null),
+                registered_in: ($registered_in | str_or_null),
+                timezone: ($timezone | str_or_null),
+                coordinates: ($coordinates | str_or_null),
+                ptr: ($ptr | str_or_null)
             },
+            ip_type: $ip_type,
             risk_scores: {
-                scamalytics: $sc_scam, ipqualityscore: $sc_ipqs, ipquery: $sc_ipq,
-                ip2location: $sc_i2l, abuseipdb: $sc_abuse, proxycheck: $sc_pcheck,
-                ipapi_is: { percent: $sc_ipapi_pct, level: $sc_ipapi_lvl },
-                ipregistry: $sc_ipreg, ipdata: $sc_ipdata, dbip: $sc_dbip
+                scamalytics: ($sc_scam | num_or_null),
+                ipqualityscore: ($sc_ipqs | num_or_null),
+                ipquery: ($sc_ipq | num_or_null),
+                ip2location: ($sc_i2l | num_or_null),
+                abuseipdb: ($sc_abuse | num_or_null),
+                proxycheck: ($sc_pcheck | num_or_null),
+                ipapi_is: {
+                    percent: ($sc_ipapi_pct | num_or_null),
+                    level: (if ($sc_ipapi_pct | num_or_null) == null then null else ($sc_ipapi_lvl | str_or_null) end)
+                },
+                ipregistry: ($sc_ipreg | num_or_null),
+                ipdata: ($sc_ipdata | num_or_null),
+                dbip: ($sc_dbip | num_or_null)
             },
+            risk_factors: $risk_factors,
+            streaming_ai: $streaming_ai,
+            cdn_edge: $cdn_edge,
             mail_mx: $mail,
             dnsbl: {
                 total: $rbl_total,
+                checked: ($rbl_total - ($rbl_skipped | length)),
                 listed_count: ($rbl_listed | length),
                 listed: $rbl_listed,
                 skipped: $rbl_skipped
